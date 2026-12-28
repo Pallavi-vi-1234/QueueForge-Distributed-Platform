@@ -3,6 +3,7 @@ import json
 import time
 import uuid
 import logging
+import signal
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
@@ -20,10 +21,18 @@ LEASES_QUEUE = "queueforge:leases"
 MAX_ATTEMPTS = 3
 LEASE_SECONDS = 300
 
+shutdown_requested = False
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
+
+
+def handle_shutdown(signum, frame):
+    global shutdown_requested
+    shutdown_requested = True
+    logging.info("Shutdown signal received. Stopping worker...")
 
 
 def current_timestamp():
@@ -72,7 +81,7 @@ return job_id
 
 
 def promote_due_jobs():
-    while True:
+    while not shutdown_requested:
         result = redis_eval(
             PROMOTE_SCRIPT,
             keys=[SCHEDULED_QUEUE, QUEUE_NAME],
@@ -202,7 +211,6 @@ return 2
 """
 
 
-# Crash recovery with maximum-attempt protection.
 RECOVER_SCRIPT = """
 local expired = redis.call(
     'ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1]
@@ -404,23 +412,41 @@ def process_next_job():
 
 
 def start_worker():
+    global shutdown_requested
+
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
+
     logging.info("QueueForge reliable worker started")
 
-    recover_expired_jobs()
+    try:
+        recover_expired_jobs()
 
-    while True:
-        try:
-            promote_due_jobs()
-            recover_expired_jobs()
+        while not shutdown_requested:
+            try:
+                promote_due_jobs()
 
-            job_found = process_next_job()
+                if shutdown_requested:
+                    break
 
-            if not job_found:
-                time.sleep(2)
+                recover_expired_jobs()
 
-        except Exception:
-            logging.exception("Worker encountered an error")
-            time.sleep(5)
+                if shutdown_requested:
+                    break
+
+                job_found = process_next_job()
+
+                if not job_found and not shutdown_requested:
+                    time.sleep(2)
+
+            except Exception:
+                logging.exception("Worker encountered an error")
+
+                if not shutdown_requested:
+                    time.sleep(5)
+
+    finally:
+        logging.info("QueueForge worker stopped gracefully")
 
 
 if __name__ == "__main__":
