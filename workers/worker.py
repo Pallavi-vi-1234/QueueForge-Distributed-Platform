@@ -1,6 +1,7 @@
 
 import json
 import time
+import uuid
 import logging
 from datetime import datetime, timezone
 
@@ -14,8 +15,10 @@ QUEUE_NAME = "queueforge:jobs"
 PROCESSING_QUEUE = "queueforge:processing"
 DLQ_NAME = "queueforge:dead"
 SCHEDULED_QUEUE = "queueforge:scheduled"
+LEASES_QUEUE = "queueforge:leases"
 
 MAX_ATTEMPTS = 3
+LEASE_SECONDS = 300
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,36 +30,234 @@ def current_timestamp():
     return datetime.now(timezone.utc).isoformat()
 
 
-def promote_due_jobs():
-    now = datetime.now(timezone.utc).timestamp()
-
-    due_jobs = redis.zrange(
-        SCHEDULED_QUEUE,
-        0,
-        now,
-        sortby="BYSCORE"
+def redis_eval(script, keys=None, args=None):
+    return redis.eval(
+        script,
+        keys=keys or [],
+        args=args or []
     )
 
-    for job_id in due_jobs:
-        job_key = f"queueforge:job:{job_id}"
-        job_data = redis.get(job_key)
 
-        if not job_data:
-            redis.zrem(SCHEDULED_QUEUE, job_id)
-            logging.warning("Scheduled job %s was not found", job_id)
-            continue
+PROMOTE_SCRIPT = """
+local jobs = redis.call(
+    'ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 1
+)
 
-        job = json.loads(job_data)
+if #jobs == 0 then
+    return nil
+end
 
-        job["status"] = "queued"
-        job["updated_at"] = current_timestamp()
+local job_id = jobs[1]
+redis.call('ZREM', KEYS[1], job_id)
 
-        redis.set(job_key, json.dumps(job))
+local job_key = 'queueforge:job:' .. job_id
+local data = redis.call('GET', job_key)
 
-        redis.zrem(SCHEDULED_QUEUE, job_id)
-        redis.lpush(QUEUE_NAME, job_id)
+if not data then
+    return job_id
+end
 
-        logging.info("Scheduled job is now ready: %s", job_id)
+local job = cjson.decode(data)
+
+if job['status'] == 'scheduled' then
+    job['status'] = 'queued'
+    job['updated_at'] = ARGV[2]
+
+    redis.call('SET', job_key, cjson.encode(job))
+    redis.call('LPUSH', KEYS[2], job_id)
+end
+
+return job_id
+"""
+
+
+def promote_due_jobs():
+    while True:
+        result = redis_eval(
+            PROMOTE_SCRIPT,
+            keys=[SCHEDULED_QUEUE, QUEUE_NAME],
+            args=[
+                str(datetime.now(timezone.utc).timestamp()),
+                current_timestamp()
+            ]
+        )
+
+        if not result:
+            break
+
+        logging.info("Checked scheduled job: %s", result)
+
+
+CLAIM_SCRIPT = """
+local job_id = redis.call('RPOPLPUSH', KEYS[1], KEYS[2])
+
+if not job_id then
+    return nil
+end
+
+local job_key = 'queueforge:job:' .. job_id
+local data = redis.call('GET', job_key)
+
+if not data then
+    redis.call('LREM', KEYS[2], 1, job_id)
+    return nil
+end
+
+local job = cjson.decode(data)
+
+if job['status'] ~= 'queued' then
+    redis.call('LREM', KEYS[2], 1, job_id)
+    return nil
+end
+
+local timestamp = ARGV[1]
+local token = ARGV[2]
+local lease_until = tonumber(ARGV[3])
+
+job['attempts'] = (job['attempts'] or 0) + 1
+job['status'] = 'processing'
+job['started_at'] = job['started_at'] or timestamp
+job['last_started_at'] = timestamp
+job['updated_at'] = timestamp
+job['worker_token'] = token
+job['lease_expires_at'] = lease_until
+
+local updated = cjson.encode(job)
+
+redis.call('SET', job_key, updated)
+redis.call('ZADD', KEYS[3], lease_until, job_id)
+
+return {job_id, updated}
+"""
+
+
+COMPLETE_SCRIPT = """
+local job_key = 'queueforge:job:' .. ARGV[1]
+local data = redis.call('GET', job_key)
+
+if not data then
+    return 0
+end
+
+local job = cjson.decode(data)
+
+if job['worker_token'] ~= ARGV[2] then
+    return 0
+end
+
+job['status'] = 'completed'
+job['result'] = cjson.decode(ARGV[3])
+job['completed_at'] = ARGV[4]
+job['updated_at'] = ARGV[4]
+job['worker_token'] = nil
+job['lease_expires_at'] = nil
+job['error'] = nil
+job['failed_at'] = nil
+
+redis.call('SET', job_key, cjson.encode(job))
+redis.call('LREM', KEYS[1], 1, ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+
+return 1
+"""
+
+
+FAIL_SCRIPT = """
+local job_key = 'queueforge:job:' .. ARGV[1]
+local data = redis.call('GET', job_key)
+
+if not data then
+    return 0
+end
+
+local job = cjson.decode(data)
+
+if job['worker_token'] ~= ARGV[2] then
+    return 0
+end
+
+job['error'] = ARGV[3]
+job['updated_at'] = ARGV[4]
+job['worker_token'] = nil
+job['lease_expires_at'] = nil
+
+redis.call('LREM', KEYS[1], 1, ARGV[1])
+redis.call('ZREM', KEYS[3], ARGV[1])
+
+if job['attempts'] < tonumber(ARGV[5]) then
+    job['status'] = 'queued'
+    redis.call('SET', job_key, cjson.encode(job))
+    redis.call('LPUSH', KEYS[2], ARGV[1])
+    return 1
+end
+
+job['status'] = 'failed'
+job['dead_letter'] = true
+job['failed_at'] = ARGV[4]
+
+redis.call('SET', job_key, cjson.encode(job))
+redis.call('LPUSH', KEYS[4], ARGV[1])
+
+return 2
+"""
+
+
+# Crash recovery with maximum-attempt protection.
+RECOVER_SCRIPT = """
+local expired = redis.call(
+    'ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1]
+)
+
+local recovered = 0
+local dead_lettered = 0
+
+for _, job_id in ipairs(expired) do
+    local job_key = 'queueforge:job:' .. job_id
+    local data = redis.call('GET', job_key)
+
+    if data then
+        local job = cjson.decode(data)
+
+        if job['status'] == 'processing' then
+            job['worker_token'] = nil
+            job['lease_expires_at'] = nil
+            job['updated_at'] = ARGV[2]
+
+            local attempts = tonumber(job['attempts'] or 0)
+            local max_attempts = tonumber(ARGV[3])
+
+            if attempts < max_attempts then
+                job['status'] = 'queued'
+
+                redis.call('SET', job_key, cjson.encode(job))
+                redis.call('LREM', KEYS[2], 1, job_id)
+                redis.call('LPUSH', KEYS[3], job_id)
+
+                recovered = recovered + 1
+            else
+                job['status'] = 'failed'
+                job['dead_letter'] = true
+                job['failed_at'] = ARGV[2]
+                job['error'] = 'Worker lease expired; maximum attempts reached'
+
+                redis.call('SET', job_key, cjson.encode(job))
+                redis.call('LREM', KEYS[2], 1, job_id)
+                redis.call('LPUSH', KEYS[4], job_id)
+
+                dead_lettered = dead_lettered + 1
+            end
+        else
+            redis.call('LREM', KEYS[2], 1, job_id)
+        end
+    else
+        redis.call('LREM', KEYS[2], 1, job_id)
+    end
+
+    redis.call('ZREM', KEYS[1], job_id)
+end
+
+return {recovered, dead_lettered}
+"""
 
 
 def execute_job(job):
@@ -77,144 +278,141 @@ def execute_job(job):
     raise ValueError(f"Unsupported task: {task_name}")
 
 
-def recover_processing_jobs():
-    processing_jobs = redis.lrange(
-        PROCESSING_QUEUE, 0, -1
+def recover_expired_jobs():
+    now = datetime.now(timezone.utc).timestamp()
+
+    result = redis_eval(
+        RECOVER_SCRIPT,
+        keys=[
+            LEASES_QUEUE,
+            PROCESSING_QUEUE,
+            QUEUE_NAME,
+            DLQ_NAME
+        ],
+        args=[
+            str(now),
+            current_timestamp(),
+            str(MAX_ATTEMPTS)
+        ]
     )
 
-    for job_id in processing_jobs:
-        job_key = f"queueforge:job:{job_id}"
-        job_data = redis.get(job_key)
+    recovered = int(result[0])
+    dead_lettered = int(result[1])
 
-        if not job_data:
-            redis.lrem(PROCESSING_QUEUE, 1, job_id)
-            continue
+    if recovered:
+        logging.warning(
+            "Recovered %s expired job(s)",
+            recovered
+        )
 
-        job = json.loads(job_data)
-
-        if job.get("status") == "processing":
-            job["status"] = "queued"
-            job["updated_at"] = current_timestamp()
-
-            redis.set(job_key, json.dumps(job))
-            redis.lpush(QUEUE_NAME, job_id)
-
-            logging.warning(
-                "Recovered unfinished job: %s", job_id
-            )
-
-        redis.lrem(PROCESSING_QUEUE, 1, job_id)
+    if dead_lettered:
+        logging.error(
+            "Moved %s exhausted job(s) to DLQ",
+            dead_lettered
+        )
 
 
 def process_next_job():
-    job_id = redis.rpoplpush(
-        QUEUE_NAME, PROCESSING_QUEUE
+    worker_token = str(uuid.uuid4())
+    timestamp = current_timestamp()
+
+    lease_until = (
+        datetime.now(timezone.utc).timestamp() + LEASE_SECONDS
     )
 
-    if not job_id:
+    claimed = redis_eval(
+        CLAIM_SCRIPT,
+        keys=[
+            QUEUE_NAME,
+            PROCESSING_QUEUE,
+            LEASES_QUEUE
+        ],
+        args=[
+            timestamp,
+            worker_token,
+            str(lease_until)
+        ]
+    )
+
+    if not claimed:
         return False
 
-    job_key = f"queueforge:job:{job_id}"
-    job_data = redis.get(job_key)
+    job_id = claimed[0]
+    job = json.loads(claimed[1])
 
-    if not job_data:
-        redis.lrem(PROCESSING_QUEUE, 1, job_id)
-        logging.warning("Job %s was not found", job_id)
-        return True
-
-    job = json.loads(job_data)
-
-    if job.get("status") != "queued":
-        redis.lrem(PROCESSING_QUEUE, 1, job_id)
-        logging.info("Skipping already handled job: %s", job_id)
-        return True
-
-    job["attempts"] = job.get("attempts", 0) + 1
+    logging.info(
+        "Processing job %s (attempt %s/%s)",
+        job_id,
+        job["attempts"],
+        MAX_ATTEMPTS
+    )
 
     try:
-        timestamp = current_timestamp()
-
-        job["status"] = "processing"
-        job.setdefault("started_at", timestamp)
-        job["last_started_at"] = timestamp
-        job["updated_at"] = timestamp
-
-        redis.set(job_key, json.dumps(job))
-
-        logging.info(
-            "Processing job %s (attempt %s/%s)",
-            job_id,
-            job["attempts"],
-            MAX_ATTEMPTS
-        )
-
         result = execute_job(job)
 
-        timestamp = current_timestamp()
+        completed = redis_eval(
+            COMPLETE_SCRIPT,
+            keys=[PROCESSING_QUEUE, LEASES_QUEUE],
+            args=[
+                job_id,
+                worker_token,
+                json.dumps(result),
+                current_timestamp()
+            ]
+        )
 
-        job["status"] = "completed"
-        job["result"] = result
-        job["completed_at"] = timestamp
-        job["updated_at"] = timestamp
-        job.pop("error", None)
-        job.pop("failed_at", None)
-
-        redis.set(job_key, json.dumps(job))
-
-        redis.lrem(PROCESSING_QUEUE, 1, job_id)
-
-        logging.info("Job completed: %s", job_id)
-
-    except Exception as error:
-        timestamp = current_timestamp()
-
-        job["error"] = str(error)
-        job["updated_at"] = timestamp
-
-        if job["attempts"] < MAX_ATTEMPTS:
-            job["status"] = "queued"
-
-            redis.set(job_key, json.dumps(job))
-            redis.lpush(QUEUE_NAME, job_id)
-            redis.lrem(PROCESSING_QUEUE, 1, job_id)
-
+        if completed == 1:
+            logging.info("Job completed: %s", job_id)
+        else:
             logging.warning(
-                "Job %s failed. Retrying.",
+                "Job %s completion rejected: ownership changed",
                 job_id
             )
 
-        else:
-            job["status"] = "failed"
-            job["dead_letter"] = True
-            job["failed_at"] = timestamp
-
-            redis.set(job_key, json.dumps(job))
-            redis.lpush(DLQ_NAME, job_id)
-            redis.lrem(PROCESSING_QUEUE, 1, job_id)
-
-            logging.error(
-                "Job %s permanently failed after %s attempts. "
-                "Moved to Dead Letter Queue.",
+    except Exception as error:
+        outcome = redis_eval(
+            FAIL_SCRIPT,
+            keys=[
+                PROCESSING_QUEUE,
+                QUEUE_NAME,
+                LEASES_QUEUE,
+                DLQ_NAME
+            ],
+            args=[
                 job_id,
-                MAX_ATTEMPTS
+                worker_token,
+                str(error),
+                current_timestamp(),
+                str(MAX_ATTEMPTS)
+            ]
+        )
+
+        if outcome == 1:
+            logging.warning("Job %s failed. Retrying.", job_id)
+        elif outcome == 2:
+            logging.error(
+                "Job %s permanently failed. Moved to DLQ.",
+                job_id
+            )
+        else:
+            logging.warning(
+                "Job %s failure update rejected: ownership changed",
+                job_id
             )
 
     return True
 
 
 def start_worker():
-    logging.info("QueueForge worker started")
+    logging.info("QueueForge reliable worker started")
 
-    try:
-        recover_processing_jobs()
-        logging.info("Processing queue recovery completed")
-    except Exception:
-        logging.exception("Could not recover processing jobs")
-        raise
+    recover_expired_jobs()
 
     while True:
         try:
             promote_due_jobs()
+            recover_expired_jobs()
+
             job_found = process_next_job()
 
             if not job_found:
