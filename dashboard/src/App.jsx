@@ -1,8 +1,7 @@
 
 import { useEffect, useState } from "react";
 
-const API = "http://127.0.0.1:8000";
-
+const API = "https://queueforge-distributed-platform.onrender.com";
 export default function App() {
   const [health, setHealth] = useState("Checking...");
   const [stats, setStats] = useState({
