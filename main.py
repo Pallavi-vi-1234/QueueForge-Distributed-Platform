@@ -1,5 +1,4 @@
 
-import uuid
 import os
 import json
 from uuid import uuid4
@@ -10,6 +9,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from upstash_redis import Redis
+
+
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
 load_dotenv()
 
@@ -24,25 +28,90 @@ redis = Redis.from_env()
 QUEUE_NAME = "queueforge:jobs"
 SCHEDULED_QUEUE = "queueforge:scheduled"
 
+
+# --------------------------------------------------
+# ATOMIC JOB CREATION LUA SCRIPT
+# --------------------------------------------------
+
+CREATE_JOB_SCRIPT = """
+local use_idempotency = ARGV[5]
+
+-- Check existing idempotency mapping.
+if use_idempotency == "1" then
+    local existing_job_id = redis.call("GET", KEYS[1])
+
+    if existing_job_id then
+        local existing_job = redis.call(
+            "GET",
+            "queueforge:job:" .. existing_job_id
+        )
+
+        if existing_job then
+            return existing_job
+        end
+
+        -- Remove stale mapping.
+        redis.call("DEL", KEYS[1])
+    end
+end
+
+-- Store job data.
+redis.call("SET", KEYS[2], ARGV[2])
+
+-- Enqueue or schedule the job.
+if ARGV[3] == "scheduled" then
+    redis.call(
+        "ZADD",
+        KEYS[4],
+        tonumber(ARGV[4]),
+        ARGV[1]
+    )
+else
+    redis.call("LPUSH", KEYS[3], ARGV[1])
+end
+
+-- Store idempotency mapping.
+if use_idempotency == "1" then
+    redis.call("SET", KEYS[1], ARGV[1])
+end
+
+return ARGV[2]
+"""
+
+
+# --------------------------------------------------
+# FASTAPI APPLICATION
+# --------------------------------------------------
+
 app = FastAPI(
     title="QueueForge",
     description="A distributed job processing platform",
     version="1.0.0"
 )
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-    "http://localhost:5173",
-    "https://queueforge-distributed-platform-1.onrender.com"
-],
+        "http://localhost:5173",
+        "https://queueforge-distributed-platform-1.onrender.com"
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
+# --------------------------------------------------
+# HELPERS
+# --------------------------------------------------
+
 def current_timestamp():
     return datetime.now(timezone.utc).isoformat()
 
+
+# --------------------------------------------------
+# REQUEST MODEL
+# --------------------------------------------------
 
 class JobRequest(BaseModel):
     task_name: str
@@ -50,6 +119,10 @@ class JobRequest(BaseModel):
     scheduled_at: datetime | None = None
     idempotency_key: str | None = None
 
+
+# --------------------------------------------------
+# HOME AND HEALTH
+# --------------------------------------------------
 
 @app.get("/")
 def home():
@@ -65,26 +138,16 @@ def health_check():
     return {"status": "healthy"}
 
 
+# --------------------------------------------------
+# ATOMIC JOB CREATION
+# --------------------------------------------------
+
 @app.post("/jobs")
 def create_job(request: JobRequest):
 
-    # Check for an existing job using the idempotency key.
-    if request.idempotency_key:
-        idempotency_redis_key = (
-            f"queueforge:idempotency:{request.idempotency_key}"
-        )
-
-        existing_job_id = redis.get(idempotency_redis_key)
-
-        if existing_job_id:
-            existing_job = redis.get(
-                f"queueforge:job:{existing_job_id}"
-            )
-
-            if existing_job:
-                return json.loads(existing_job)
-
     # Validate scheduled time.
+    scheduled_timestamp = 0
+
     if request.scheduled_at:
         scheduled_time = request.scheduled_at
 
@@ -102,7 +165,7 @@ def create_job(request: JobRequest):
                 detail="scheduled_at must be in the future"
             )
 
-    # Create a new job.
+    # Generate job.
     job_id = str(uuid4())
     timestamp = current_timestamp()
 
@@ -119,36 +182,45 @@ def create_job(request: JobRequest):
         job["status"] = "scheduled"
         job["scheduled_at"] = request.scheduled_at.isoformat()
 
-        redis.set(
-            f"queueforge:job:{job_id}",
-            json.dumps(job)
-        )
+    job_json = json.dumps(job)
 
-        redis.zadd(
-            SCHEDULED_QUEUE,
-            {job_id: scheduled_timestamp}
-        )
+    # Redis keys.
+    idempotency_key = (
+        f"queueforge:idempotency:{request.idempotency_key}"
+        if request.idempotency_key
+        else "queueforge:idempotency:no-key"
+    )
 
-    else:
-        redis.set(
-            f"queueforge:job:{job_id}",
-            json.dumps(job)
-        )
+    job_key = f"queueforge:job:{job_id}"
 
-        redis.lpush(QUEUE_NAME, job_id)
+    # Execute atomic Redis operation.
+    result = redis.eval(
+        CREATE_JOB_SCRIPT,
+        keys=[
+            idempotency_key,
+            job_key,
+            QUEUE_NAME,
+            SCHEDULED_QUEUE
+        ],
+        args=[
+            job_id,
+            job_json,
+            job["status"],
+            str(scheduled_timestamp),
+            "1" if request.idempotency_key else "0"
+        ]
+    )
 
-    # Save the idempotency key.
-    if request.idempotency_key:
-        redis.set(
-            f"queueforge:idempotency:{request.idempotency_key}",
-            job_id
-        )
+    return json.loads(result)
 
-    return job
 
+# --------------------------------------------------
+# GET JOB DETAILS
+# --------------------------------------------------
 
 @app.get("/jobs/{job_id}")
 def get_job(job_id: str):
+
     job_data = redis.get(f"queueforge:job:{job_id}")
 
     if job_data is None:
@@ -160,8 +232,13 @@ def get_job(job_id: str):
     return json.loads(job_data)
 
 
+# --------------------------------------------------
+# JOB STATISTICS
+# --------------------------------------------------
+
 @app.get("/stats")
 def get_stats():
+
     job_keys = redis.keys("queueforge:job:*")
 
     stats = {
@@ -186,8 +263,15 @@ def get_stats():
                 stats[status] += 1
 
     return stats
+
+
+# --------------------------------------------------
+# LIST RECENT JOBS
+# --------------------------------------------------
+
 @app.get("/jobs")
 def list_jobs():
+
     job_keys = redis.keys("queueforge:job:*")
 
     jobs = []

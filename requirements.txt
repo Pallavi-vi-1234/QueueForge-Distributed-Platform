@@ -4,3 +4,4 @@ python-dotenv
 upstash-redis
 pytest
 httpx
+fakeredis[lua]
